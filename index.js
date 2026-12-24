@@ -54,6 +54,7 @@ let targets = [];
 let hostIdx = 0;
 let lastError = null;
 let gold = null;
+let autdPrice = null;
 const goldRing = [];
 
 const beijingNow = () => new Date(Date.now() + (new Date().getTimezoneOffset() + 480) * 60_000);
@@ -197,6 +198,20 @@ async function pollSector() {
   }
 }
 
+// 新浪行情带自己的时间字段（第 6 项 HH:MM:SS、第 12 项 YYYY-MM-DD）。
+// 它的 CDN 偶尔会返回几秒到几分钟前的旧快照，价格在旧/新之间来回跳；
+// 这里把报价时间转成毫秒，只接受时间不倒退的样本。
+let lastXauQuoteAt = 0;
+let lastAutdQuoteAt = 0;
+
+function quoteEpoch(parts) {
+  const d = parts[12];
+  const h = parts[6];
+  if (!d || !h || !/^\d{4}-\d{2}-\d{2}$/.test(d) || !/^\d{2}:\d{2}:\d{2}$/.test(h)) return null;
+  const ms = Date.parse(`${d}T${h}`);
+  return isFinite(ms) ? ms : null;
+}
+
 async function pollGold() {
   try {
     const r = await fetch('https://hq.sinajs.cn/list=hf_XAU,gds_AUTD', {
@@ -210,41 +225,55 @@ async function pollGold() {
     };
     const xau = pick('hf_XAU');
     const autd = pick('gds_AUTD');
-    if (xau && isFinite(Number(xau[0]))) {
-      const price = Number(xau[0]);
-      const prev = Number(xau[1]);
-      const now = Date.now();
+    const now = Date.now();
 
-      goldRing.push({ t: now, p: price });
-      const cut = now - KEEP_MS;
-      while (goldRing.length && goldRing[0].t < cut) goldRing.shift();
-
-      // 1 分钟变化
-      let ref = null;
-      for (const s of goldRing) if (now - s.t >= 55_000 && (!ref || s.t > ref.t)) ref = s;
-      const net1m = ref ? ((price - ref.p) / ref.p) * 100 : null;
-
-      // 20 秒内最大位移
-      let burst = 0, dir = 0;
-      for (let i = 0; i < goldRing.length; i++) {
-        for (let j = i + 1; j < goldRing.length; j++) {
-          if (goldRing[j].t - goldRing[i].t > 20_000) break;
-          const mv = (Math.abs(goldRing[j].p - goldRing[i].p) / goldRing[i].p) * 100;
-          if (mv > burst) { burst = mv; dir = goldRing[j].p >= goldRing[i].p ? 1 : -1; }
-        }
+    // 国内金价：同样按报价时间过滤旧快照
+    if (autd && isFinite(Number(autd[0]))) {
+      const aAt = quoteEpoch(autd);
+      if (aAt === null || aAt >= lastAutdQuoteAt) {
+        if (aAt !== null) lastAutdQuoteAt = aAt;
+        autdPrice = Number(autd[0]);
       }
-
-      gold = {
-        price,
-        prevClose: isFinite(prev) ? prev : null,
-        dayPct: isFinite(prev) && prev > 0 ? ((price - prev) / prev) * 100 : null,
-        autd: autd && isFinite(Number(autd[0])) ? Number(autd[0]) : (gold ? gold.autd : null),
-        net1m: net1m === null ? null : +net1m.toFixed(3),
-        burst: +burst.toFixed(3),
-        dir,
-        at: now,
-      };
     }
+
+    if (!xau || !isFinite(Number(xau[0]))) return;
+    const qAt = quoteEpoch(xau);
+    if (qAt !== null && qAt < lastXauQuoteAt) return; // 旧快照，丢弃
+    if (qAt !== null) lastXauQuoteAt = qAt;
+
+    const price = Number(xau[0]);
+    const prev = Number(xau[1]);
+
+    goldRing.push({ t: now, p: price });
+    const cut = now - KEEP_MS;
+    while (goldRing.length && goldRing[0].t < cut) goldRing.shift();
+
+    // 1 分钟变化
+    let ref = null;
+    for (const s of goldRing) if (now - s.t >= 55_000 && (!ref || s.t > ref.t)) ref = s;
+    const net1m = ref ? ((price - ref.p) / ref.p) * 100 : null;
+
+    // 20 秒内最大位移
+    let burst = 0, dir = 0;
+    for (let i = 0; i < goldRing.length; i++) {
+      for (let j = i + 1; j < goldRing.length; j++) {
+        if (goldRing[j].t - goldRing[i].t > 20_000) break;
+        const mv = (Math.abs(goldRing[j].p - goldRing[i].p) / goldRing[i].p) * 100;
+        if (mv > burst) { burst = mv; dir = goldRing[j].p >= goldRing[i].p ? 1 : -1; }
+      }
+    }
+
+    gold = {
+      price,
+      prevClose: isFinite(prev) ? prev : null,
+      dayPct: isFinite(prev) && prev > 0 ? ((price - prev) / prev) * 100 : null,
+      autd: autdPrice ?? (gold ? gold.autd : null),
+      net1m: net1m === null ? null : +net1m.toFixed(3),
+      burst: +burst.toFixed(3),
+      dir,
+      quoteAt: qAt,
+      at: now,
+    };
   } catch { /* 保持上次值 */ }
 }
 
