@@ -203,6 +203,18 @@ async function pollSector() {
 // 这里把报价时间转成毫秒，只接受时间不倒退的样本。
 let lastXauQuoteAt = 0;
 let lastAutdQuoteAt = 0;
+let usdCny = null;
+
+// 上金所 Au(T+D) 交易时段（北京时间）：日间 09:00–11:30、13:30–15:30，夜间 19:50–次日 02:30
+// 周六凌晨是周五夜盘的尾巴，周日全天休市
+function sgeSessionOpen() {
+  const d = new Date();
+  const day = d.getDay(); // 0 周日 … 6 周六
+  const m = d.getHours() * 60 + d.getMinutes();
+  if (day === 0) return false;
+  if (day === 6) return m < 150;
+  return (m >= 540 && m < 690) || (m >= 810 && m < 930) || m >= 1190;
+}
 
 function quoteEpoch(parts) {
   const d = parts[12];
@@ -214,7 +226,7 @@ function quoteEpoch(parts) {
 
 async function pollGold() {
   try {
-    const r = await fetch('https://hq.sinajs.cn/list=hf_XAU,gds_AUTD', {
+    const r = await fetch('https://hq.sinajs.cn/list=hf_XAU,gds_AUTD,fx_susdcny', {
       headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn' },
       signal: AbortSignal.timeout(6000),
     });
@@ -225,20 +237,34 @@ async function pollGold() {
     };
     const xau = pick('hf_XAU');
     const autd = pick('gds_AUTD');
+    const fx = pick('fx_susdcny');
     const now = Date.now();
+
+    if (fx) {
+      const v = Number(fx[8]);
+      const p = isFinite(v) && v > 0 ? v : Number(fx[1]);
+      if (isFinite(p) && p > 0) usdCny = p;
+    }
+
+    // 防呆：CDN 偶发返回"未来时间"会让 lastXxxQuoteAt 永久领先于真实行情，
+    // 导致后续所有报价被当成旧快照丢弃（金价冻结一整天）。超过 now+5min 的时间戳一律不用。
+    const futureGuard = 5 * 60 * 1000;
 
     // 国内金价：同样按报价时间过滤旧快照
     if (autd && isFinite(Number(autd[0]))) {
-      const aAt = quoteEpoch(autd);
-      if (aAt === null || aAt >= lastAutdQuoteAt) {
+      let aAt = quoteEpoch(autd);
+      if (aAt !== null && aAt > now + futureGuard) aAt = null;
+      if (aAt === null || aAt >= lastAutdQuoteAt || lastAutdQuoteAt > now + futureGuard) {
         if (aAt !== null) lastAutdQuoteAt = aAt;
         autdPrice = Number(autd[0]);
       }
     }
 
     if (!xau || !isFinite(Number(xau[0]))) return;
-    const qAt = quoteEpoch(xau);
-    if (qAt !== null && qAt < lastXauQuoteAt) return; // 旧快照，丢弃
+    const qAtRaw = quoteEpoch(xau);
+    const qAt = qAtRaw !== null && qAtRaw > now + futureGuard ? null : qAtRaw;
+    // 只有在 last 不是异常未来值时，才按"时间倒退"丢弃；否则先重置再接受。
+    if (qAt !== null && qAt < lastXauQuoteAt && lastXauQuoteAt <= now + futureGuard) return;
     if (qAt !== null) lastXauQuoteAt = qAt;
 
     const price = Number(xau[0]);
@@ -268,6 +294,11 @@ async function pollGold() {
       prevClose: isFinite(prev) ? prev : null,
       dayPct: isFinite(prev) && prev > 0 ? ((price - prev) / prev) * 100 : null,
       autd: autdPrice ?? (gold ? gold.autd : null),
+      // 上金所休市时 Au(T+D) 会停在收盘价；用 XAU/USD × USDCNY ÷ 31.1035 折算一个实时的元/克
+      autdImplied: prev > 0 && usdCny ? +((price / 31.1035) * usdCny).toFixed(2) : null,
+      usdcny: usdCny,
+      sgeLive: sgeSessionOpen(),
+      autdAt: lastAutdQuoteAt || null,
       net1m: net1m === null ? null : +net1m.toFixed(3),
       burst: +burst.toFixed(3),
       dir,

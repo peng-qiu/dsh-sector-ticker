@@ -293,11 +293,14 @@ window.__ModuleLoader__.load({
         const shortColor = shortDir === 'down' ? DOWN : UP;
         const gSev = short ? sevOf(short.pct, short.win === '20s' ? 0.20 : 0.35, short.win === '20s' ? 0.36 : 0.63) : 0;
         const muted = { color: 'inherit', opacity: 0.6 };
+        // 上金所休市（15:30–20:00）时 Au(T+D) 停在收盘价，改用 XAU×USDCNY 折算的实时元/克
+        const useImplied = gold.sgeLive === false && typeof gold.autdImplied === 'number';
+        const cny = useImplied ? gold.autdImplied : gold.autd;
         const spans = goldMode === 'silent' ? [] : [
           h('span', { key: 'p', style: { fontWeight: 600, color: gColor } }, fmt(gold.price)),
           h('span', { key: 'c', style: { color: gColor } }, gPct === null ? '' : `${gPct >= 0 ? '+' : ''}${gPct.toFixed(2)}%`),
           h('span', { key: 's1', style: S.wrap }, '│'),
-          h('span', { key: 'a', style: S.wrap }, fmt(gold.autd)),
+          h('span', { key: 'a', style: S.wrap }, (useImplied ? '≈' : '') + fmt(cny)),
           short ? h('span', { key: 'o', style: muted }, '(') : null,
           short ? h('span', { key: 'w', style: muted }, short.win) : null,
           short ? h('span', { key: 'd', style: { color: shortColor } }, shortDir) : null,
